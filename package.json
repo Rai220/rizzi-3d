@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "model": "python3 tools/build_rizzi.py",
     "validate": "node tools/validate.mjs",
-    "check": "node tools/game_check.mjs && node tools/extra_check.mjs && node tools/run_check.mjs && node tools/walk_check.mjs",
+    "check": "node tools/game_check.mjs && node tools/extra_check.mjs && node tools/run_check.mjs",
     "anims": "node tools/retarget_ual.mjs && node tools/retarget_cmu.mjs"
   },
   "dependencies": {

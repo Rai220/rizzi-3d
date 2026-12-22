@@ -15,11 +15,10 @@
 import * as THREE from 'three';
 import { limbThrough, setWorldQuaternion, twoBoneIK } from './ik.js';
 import { clamp, smoothstep } from './legs.js';
-import { Q, arm, shoulder, torso, foot as footQ } from '../rig.js';
+import { Q, arm, shoulder, torso } from '../rig.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const lerp = (a, b, k) => a + (b - a) * k;
-const _q1 = new THREE.Quaternion();
 const _m0 = new THREE.Matrix4(), _m1 = new THREE.Matrix4(), _q = new THREE.Quaternion();
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
 
@@ -492,20 +491,11 @@ export class Moves {
     this.nextVaultHand = handSide === 'left' ? 'right' : 'left';
     const hs = handSide === 'left' ? 1 : -1;    // planted hand side (+1 = her left); legs swing to -hs
     const total = e + barrier.depth + 0.62;
-    const dur = clamp(0.66 + 0.32 * (h - 0.65) + 0.12 * (e - 0.46), 0.62, 0.82);
-    const feet = {};
-    for (const side of ['left', 'right']) {
-      const foot = ch.avatar.bone(side + 'Foot');
-      const p = foot.getWorldPosition(new THREE.Vector3()).sub(start);
-      feet[side] = { along: p.dot(dir), out: p.dot(left), y: p.y, q: foot.quaternion.clone() };
-    }
+    const dur = clamp(total / Math.max(ch.spd, 2.45), 0.52, 0.72);
     const H0 = this.hipY;
     this.vault = {
       t: 0, dur, start, dir, left, yaw: Math.atan2(dir.x, dir.z), e, h, farH, depth: barrier.depth, total,
-      launch: ['hips', 'spine', 'chest', ...['left', 'right'].flatMap(side =>
-        ['Shoulder', 'UpperArm', 'LowerArm', 'Hand'].map(name => side + name))]
-        .map(n => [ch.avatar.bone(n), ch.avatar.bone(n).quaternion.clone()]),
-      feet, hipFrom: ch.avatar.bone('hips').position.clone(), handSide, hs, H0, exitSpeed: Math.max(ch.spd * 0.94, 2.45),
+      handSide, hs, H0, exitSpeed: Math.max(ch.spd * 0.94, 2.45),
     };
     return this.vault;
   }
@@ -513,26 +503,22 @@ export class Moves {
   vaultRoot(t) {
     const V = this.vault, u = clamp(t / V.dur, 0, 1);
     const along = V.total * u;
-    const plat = smoothstep(0, 0.28, u) * (1 - smoothstep(0.53, 1, u));
+    const plat = smoothstep(0.05, 0.22, u) * (1 - smoothstep(0.68, 0.90, u));
     // Lift pelvis cleanly above the barrier while forward/side torso tilt keeps the support shoulder within arm reach
     const peakRootLift = Math.max(0.18, V.h - 0.62);
     const lift = lerp(0, V.farH, smoothstep(0.55, 1.0, u)) + peakRootLift * plat;
-    const lat = -V.hs * 0.22 * Math.sin(Math.PI * u) ** 1.4;
+    const lat = -V.hs * 0.22 * plat;
     return new THREE.Vector3().copy(V.start).addScaledVector(V.dir, along).addScaledVector(V.left, lat).setY(V.start.y + lift);
   }
 
   vaultPose() {
     const V = this.vault, ch = this.ch, A = ch.avatar, s = ch.v0sign;
     const u = clamp(V.t / V.dur, 0, 1);
-    const plat = smoothstep(0, 0.28, u) * (1 - smoothstep(0.53, 1, u));
-    const prior = 1 - smoothstep(0, 0.19, u);
-    for (const [bone, q] of V.launch) bone.quaternion.slerp(q, prior);
-    const pelvis = A.bone('hips').position;
-    pelvis.lerp(V.hipFrom, 1 - smoothstep(0, 0.25, u));
-    pelvis.y = lerp(lerp(V.hipFrom.y, V.H0, plat), V.H0 - 0.045, smoothstep(0.66, 1, u));
+    const plat = smoothstep(0.05, 0.22, u) * (1 - smoothstep(0.68, 0.92, u));
+    A.bone('hips').position.y = lerp(A.bone('hips').position.y, V.H0, plat);
     // Athletic speed-vault tilt: pelvis rolls away from planted hand while torso leans forward over the barrier
     const hipRoll = V.hs * 0.64 * plat;
-    const pitch = 0.50 * plat;
+    const pitch = 0.46 * plat;
     A.addBone('hips', torso(pitch * 0.65, -V.hs * 0.18 * plat, -hipRoll));
     A.addBone('spine', torso(pitch * 0.25, 0, hipRoll * 0.18));
     A.addBone('chest', torso(pitch * 0.15, 0, hipRoll * 0.12));
@@ -543,30 +529,27 @@ export class Moves {
     for (const [n, q] of Object.entries(freePose)) A.blendBone(n, q, plat * 0.88);
     A.root.updateMatrixWorld(true);
 
-    // Carry the two ankles on separate arcs. Use a fixed forward pole
-    // through the crossing instead of reconstructing the hinge from
-    // near-collinear key points on either side of the barrier.
+    // Swing & tuck both legs high and sideways above the barrier top across the entire crossing plateau
+    const rightW = new THREE.Vector3().copy(V.left).negate();
     for (const side of ['left', 'right']) {
-      const sign = side === 'left' ? 1 : -1;
-      const lead = sign === -V.hs;
-      const [upper, lower, foot] = ['UpperLeg', 'LowerLeg', 'Foot'].map(name => A.bone(side + name));
-      const from = V.feet[side];
-      const rise = smoothstep(0, lead ? 0.33 : 0.37, u);
-      const fall = smoothstep(lead ? 0.55 : 0.67, 1, u);
-      const out = lerp(sign * 0.055, -V.hs * (lead ? 0.49 : 0.34), 1 - fall);
-      const whip = -0.32 + (lead ? 0.54 : 0.44) * smoothstep(0.21, 0.74, u);
-      const along = lerp(whip, lead ? 0.156 : -0.46, lead ? fall : smoothstep(0.69, 1, u));
-      const finish = V.start.y + V.farH + ch.ankleH + (lead ? 0 : 0.243);
-      const y = lerp(lerp(V.start.y + from.y, V.start.y + V.h + (lead ? 0.29 : 0.20), rise), finish, fall);
-      const target = ch.position.addScaledVector(V.dir, lerp(from.along, along, rise))
-        .addScaledVector(V.left, lerp(from.out, out, rise)).setY(y);
-      const pole = V.dir.clone().addScaledVector(UP, 0.26 * plat).addScaledVector(V.left, -V.hs * 0.54 * plat);
-      twoBoneIK(upper, lower, foot, target, pole, 1, 1, _b.set(-s, 0, 0), true);
-      foot.quaternion.copy(from.q).slerp(A.conv(footQ(lerp(0.42, lead ? -0.035 : 0.22, fall))), rise);
-      const flat = _q.setFromAxisAngle(UP, V.yaw + (s < 0 ? Math.PI : 0))
-        .multiply(footQ(s * (lead ? 0 : 1.34)));
-      foot.quaternion.slerp(lower.getWorldQuaternion(_q1).invert().multiply(flat), smoothstep(0.79, 1, u));
-      foot.updateWorldMatrix(false, true);
+      const sgn = side === 'left' ? 1 : -1;
+      const isLead = sgn === -V.hs;
+      const [upper, lower, foot] = [`${side}UpperLeg`, `${side}LowerLeg`, `${side}Foot`].map((n) => A.bone(n));
+      const hipW = new THREE.Vector3().setFromMatrixPosition(upper.matrixWorld);
+      const whip = lerp(-0.14, 0.22, smoothstep(0.25, 0.72, u));
+      const stride = smoothstep(0.66, 1.0, u) * (isLead ? 0.24 : -0.16);
+      const clearY = V.start.y + V.h + 0.24 + (isLead ? 0.06 : 0.02);
+      const groundAnkleY = V.start.y + V.farH * smoothstep(0.55, 1.0, u) + ch.ankleH;
+      const footW = new THREE.Vector3().copy(hipW)
+        .addScaledVector(V.dir, whip * plat + stride * (1 - plat * 0.5))
+        .addScaledVector(V.left, -V.hs * 0.30 * plat + sgn * 0.06 * (1 - plat))
+        .setY(lerp(groundAnkleY, clearY, plat));
+      const kneeY = Math.max(lerp(hipW.y, footW.y, 0.5), V.start.y + V.h + 0.28 * plat);
+      const kneeW = new THREE.Vector3().copy(hipW).lerp(footW, 0.50)
+        .addScaledVector(V.dir, 0.22 * (0.3 + 0.7 * plat))
+        .addScaledVector(V.left, -V.hs * 0.22 * plat)
+        .setY(kneeY);
+      limbThrough(upper, lower, foot, kneeW, footW, _b.set(-s, 0, 0), rightW, plat);
     }
 
     // support hand plants firmly on the centre of the barrier top during u in [0.18, 0.54] with zero slip

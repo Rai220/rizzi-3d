@@ -81,14 +81,9 @@ const togglePointerLock = () => {
   if (document.pointerLockElement === el) document.exitPointerLock?.();
   else el.requestPointerLock?.();
 };
-const PREVENT = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+const PREVENT = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab']);
 addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT') {
-    // Preserve keyboard activation of checkboxes. Movement keys return
-    // control to the game after a click on a setting.
-    if (e.target.type !== 'checkbox' || e.code === 'Space' || e.code === 'Tab') return;
-    if (e.code.startsWith('Key') || e.code.startsWith('Arrow')) e.target.blur();
-  }
+  if (e.target.tagName === 'INPUT') return;
   if (PREVENT.has(e.code)) e.preventDefault();
   if (e.repeat) return;
   keys.add(e.code);

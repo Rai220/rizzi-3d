@@ -27,14 +27,13 @@ const smooth01 = (lo, hi, x) => { const t = Math.min(1, Math.max(0, (x - lo) / (
  * @param pole 0..1 how strongly the bend plane is turned towards poleDir. With 0 the plane the limb
  *   currently bends in is kept and poleDir only decides for a (nearly) straight limb, where that
  *   plane is undefined - without this a straight mocap leg buckles sideways when IK shortens it.
- * @param targetPole if true, measure the pole about the final limb direction.
  * @param hinge the axis the middle joint bends about, in the bones' own frame (optional). With it the
  *   two bones are built from the solved triangle: each along its segment, and turned about its length
  *   so that the joint's axis lies on the bend axis. Without it the bones are swung from the pose they
  *   are in, which leaves how a nearly straight limb is turned about its own length to chance (the
  *   plane of a bend of a degree or two is noise): the thigh of a standing leg ends up turned any way.
  */
-export function twoBoneIK(upper, lower, end, target, poleDir, weight = 1, pole = 0, hinge = null, targetPole = false) {
+export function twoBoneIK(upper, lower, end, target, poleDir, weight = 1, pole = 0, hinge = null) {
   if (weight <= 0) return;
   a.setFromMatrixPosition(upper.matrixWorld);
   b.setFromMatrixPosition(lower.matrixWorld);
@@ -69,10 +68,6 @@ export function twoBoneIK(upper, lower, end, target, poleDir, weight = 1, pole =
   let newA, newB;
   if (hinge) {
     wT.copy(want).applyQuaternion(r2);                                 // the bend axis of the solved limb
-    // A planned footprint supplies a world-space pole for the final
-    // hip-to-ankle vector. Transporting it from the mocap vector adds
-    // a second twist when the player turns mid-step.
-    if (targetPole && axis1.crossVectors(at, poleDir).lengthSq() > 1e-10) wT.copy(axis1).normalize();
     tg.copy(at).normalize();
     wT.addScaledVector(tg, -wT.dot(tg)).normalize();
     dU.copy(tg).applyAxisAngle(wT, acAb1);                             // root -> middle joint

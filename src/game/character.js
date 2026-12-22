@@ -6,8 +6,8 @@
 //            walls, ledges and dynamic bodies (which it pushes); gravity acts when the probe
 //            under her finds no ground.
 //  gaits     motion-captured walk / brisk walk / jog / run cycles (CMU mocap) plus a keyed sprint,
-//            blended by ground speed with synchronised foot phases. walking.js plans
-//            footprints and high steps, running.js handles stance and flight on level ground.
+//            blended by ground speed with synchronised foot phases; jump, roll and ledge climb
+//            are driven by the root-motion curves of their clips.
 //  dynamics  everything that carries weight is a spring-damper instead of a snap:
 //              - velocity follows the stick through a critically damped spring; she runs where
 //                she faces, and her heading turns as fast as legs can step it round, her grip
@@ -27,7 +27,6 @@ import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-v
 import { recenterClip } from '../avatar.js';
 import { setWorldQuaternion, twoBoneIK } from './ik.js';
 import { Legs, clamp, damp, smoothstep, spring } from './legs.js';
-import { Walking } from './walking.js';
 import { runningStride } from './running.js';
 import { Moves } from './moves.js';
 import { arm, fingers, foot as footQ, lowerLeg, torso, upperLeg } from '../rig.js';
@@ -35,7 +34,6 @@ import { arm, fingers, foot as footQ, lowerLeg, torso, upperLeg } from '../rig.j
 export const TUNING = {
   radius: 0.22, height: 1.5, crouchHeight: 1.02, float: 0.36, skin: 0.02, rideHalflife: 0.06,
   crouch: 0.72, walk: 1.15, jog: 2.9, sprint: 4.6,
-  stairJog: 1.19, stairSprint: 1.29, stairHold: 0.67, // m/s on regular treads, seconds to clear the last one
   velHalflife: 0.11, airHalflife: 0.4, turnHalflife: 0.07,
   latAccel: 5.5,           // m/s^2 of sideways grip: the faster she runs, the wider she has to turn
   turnStand: 3.3,          // rad/s she can step herself round on the spot (190 deg/s) ...
@@ -56,7 +54,6 @@ export const TUNING = {
   autoClimb: 0.3,          // seconds of pushing against a higher ledge before she climbs it by herself
 };
 const GAITS = ['walk', 'walk_brisk', 'jog', 'run', 'sprint'];
-const STEP_EXIT = 0.32;
 const CLIPS = ['idle', ...GAITS, 'roll', 'crouch_idle', 'crouch_walk', 'slide_loop', 'dance', 'swim_idle', 'swim_fwd'];
 const UP = new THREE.Vector3(0, 1, 0);
 const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3();
@@ -83,9 +80,8 @@ class BoneSpring {
       if (q1.w < 0) q1.set(-q1.x, -q1.y, -q1.z, -q1.w);
       const s = Math.hypot(q1.x, q1.y, q1.z);
       const ang = 2 * Math.atan2(s, q1.w);
-      // Teleports clear the spring explicitly. A large live motion
-      // (e.g. vault to run) must still have a continuous elbow path.
-      const f = s > 1e-6 ? Math.min(1.1, ang) / s : 2;
+      if (ang > 1.1) { this.q.copy(target); this.w.set(0, 0, 0); break; }   // teleports / big pose changes
+      const f = s > 1e-6 ? ang / s : 2;
       this.w.x += (this.k * q1.x * f - this.c * this.w.x) * h;
       this.w.y += (this.k * q1.y * f - this.c * this.w.y) * h;
       this.w.z += (this.k * q1.z * f - this.c * this.w.z) * h;
@@ -133,13 +129,6 @@ const DROP = { spine: torso(0.1), chest: torso(0.06), upperChest: torso(0.03), n
 // ... and the moment before she lands: legs nearly straight under her, toes down, arms coming forward
 const REACH = { spine: torso(0.08), chest: torso(0.05), upperChest: torso(0.02), neck: torso(0.02), head: torso(0.08),
   ...both((s) => ({ ...arm(s, { down: 0.85, yaw: 0.9, twist: 0.1, bend: 0.45 }), [`${s}UpperLeg`]: upperLeg(s, { fwd: 0.2, out: 0.05 }), [`${s}LowerLeg`]: lowerLeg(0.32), [`${s}Foot`]: footQ(0.55) })) };
-// Soften the knee and bring the ball of the foot under the shin
-// before the capsule touches the floor.
-const TOUCHDOWN = both(s => ({
-  [s + 'UpperLeg']: upperLeg(s, { fwd: 0.32, out: 0.052 }),
-  [s + 'LowerLeg']: lowerLeg(0.605),
-  [s + 'Foot']: footQ(-0.048),
-}));
 // before the jump: sink, lean forward, arms swing back (the legs bend because the pelvis is lowered)
 const PREP = {
   spine: torso(0.2), chest: torso(0.1), upperChest: torso(0.04), neck: torso(-0.08), head: torso(-0.1),
@@ -216,7 +205,6 @@ export class Character {
     this.dip = 0; this.dipV = 0;             // extra compression from landing impacts
     this.reach = 0;
     this.visV = 0;
-    this.walking = new Walking(this);
     this.legs = new Legs(this);
     this.moves = new Moves(this);
     this.feet = this.legs.feet;
@@ -319,41 +307,18 @@ export class Character {
     this.setLowCapsule(false);
     this.body.setTranslation({ x, y: y + this.feetOffset, z }, true);
     this.body.setNextKinematicTranslation({ x, y: y + this.feetOffset, z });
-    this.world.physics.propagateModifiedBodyPositionsToColliders();
     this.vel.set(0, 0, 0); this.acc.set(0, 0, 0);
     this.spd = this.spdA = 0; this.prep = null;
     this.yaw = yaw; this.yawRate = 0; this.turnErr = this.turnWant = 0; this.twist = this.twistV = 0;
-    // Fast travel is a cut, not a crossfade from the previous terrain.
-    // A stale sprint clip or a cached riser can otherwise move a planted
-    // foot on the very first frame in the new location.
-    this.speed = this.grade = this.tread = this.treadT = this.probeT = this.pushT = this.blockedT = 0;
-    this.stairHold = 0;
-    this.ledgeAhead = this.stepS = null;
-    this.strideN = this.strideK = this.cycleTime = 1;
-    this.ikW = 1;
-    this.phase = this.airW = this.airTime = this.sinceGround = this.prepW = this.pushW = 0;
-    this.standing = this.squaring = this.jumped = false;
-    this.startFoot = 'left';
-    this.straighten = this.lean.roll = this.lean.pitch = this.lean.rollV = this.lean.pitchV = 0;
-    this.armPush.left = this.armPush.right = 0;
-    this.sfxEvents.length = 0;
-    if (this.clips) {
-      for (const name of CLIPS) {
-        this.weights[name] = name === 'idle' ? 1 : 0;
-        this.times[name] = 0;
-      }
-    }
     this.visY = y; this.visV = 0;
     this.state = 'ground';
     this.pelvis = this.pelvisV = this.dip = this.dipV = this.reach = 0;
     this.squat = this.prepSq = 0;
     this.crouchW = 0; this.pushW2 = 0; this.pushHit = null; this.dancing = false;
     this.beamW = 0; this.throwAnim = null; this.waterDepth = 0;
-    this.hipTransition = this.lastHip = this.flightPose = null;
-    this.walking.reset();
     this.moves.reset();
     this.runWeight = 0;
-    this.legs.reset(true);
+    this.legs.reset();
     for (const s of this.springs ?? []) s.q = null;
   }
 
@@ -421,24 +386,8 @@ export class Character {
     if (base && top.point.y - base.point.y < minHeight) return null;
     // head room on top and in front of the edge
     if (this.ray({ x: inside.x, y: top.point.y + 0.1, z: inside.z }, { x: 0, y: 1, z: 0 }, 1.5)) return null;
-    // Approach an oblique ledge along the requested path if it leads
-    // to a usable landing. The normal alone can lead off a slab corner.
-    let stepDir = n.clone().negate();
-    if (height <= T.stepMax) {
-      const fits = heading => {
-        for (const across of [-0.072, 0, 0.072]) {
-          const x = wall.point.x + heading.x * STEP_EXIT + heading.z * across;
-          const z = wall.point.z + heading.z * STEP_EXIT - heading.x * across;
-          const support = this.groundAt(x, top.point.y, z, 0.16, 0.14);
-          if (!support || support.n.y < this.cosMax || Math.abs(support.point.y - top.point.y) > 0.12) return false;
-        }
-        return true;
-      };
-      if (fits(dir)) stepDir = dir.clone();
-      else if (!fits(stepDir)) return null;
-    }
-    const edgeDist = (wall.point.x - p.x) * stepDir.x + (wall.point.z - p.z) * stepDir.z;
-    return { height, stepDir, top: top.point.y, normal: n, edge: new THREE.Vector3(wall.point.x, top.point.y, wall.point.z), edgeDist };
+    const edgeDist = (wall.point.x - p.x) * -n.x + (wall.point.z - p.z) * -n.z;
+    return { height, top: top.point.y, normal: n, edge: new THREE.Vector3(wall.point.x, top.point.y, wall.point.z), edgeDist };
   }
 
   /** Is there a thin barrier (0.62 - 1.08 m) ahead with open landing space behind it for a parkour vault? */
@@ -574,7 +523,7 @@ export class Character {
   // ---------------------------------------------------------------- simulation
   /** Advance physics and the state machine. Call once per frame before avatar.update(). */
   step(dt) {
-    // A zero-length frame must not reach the divisions below.
+    // a zero-length frame (THREE.Clock returns 0 on its first call) must not reach the divisions below
     if (!(dt > 1e-5)) return;
     dt = Math.min(dt, 1 / 30);
     const T = TUNING, inp = this.input;
@@ -656,22 +605,7 @@ export class Character {
         this.grade += (g - this.grade) * damp(6, dt);
         slow = this.grade > 0 ? 1 / (1 + T.uphillSlow * this.grade) : 1 / (1 + T.downhillSlow * -this.grade);
         this.treadT -= dt;
-        if (this.treadT <= 0) {
-          this.treadT = 0.10;
-          this.tread = this.speed > 0.3 ? this.findTreads(pos, dir) : 0;
-          // Brake *before* the first riser. At sprint speed the previous
-          // probe was less than a single support phase from the stairs.
-          const approaching = !inp.walk && want > 0.35 && dir.dot(move) > 0.8;
-          const stairsAhead = !!this.tread || (approaching && [0.65, 1.25].some(d => {
-            const p = pos.clone().addScaledVector(dir, d);
-            const far = this.groundAt(p.x + dir.x * 0.96, pos.y, p.z + dir.z * 0.96, 0.9, 0.94);
-            return far && Math.abs(far.point.y - pos.y) > 0.18 && this.findTreads(p, dir);
-          }));
-          // Keep the short cadence over the top step while the rear
-          // ankle is still on a lower tread.
-          if (stairsAhead) this.stairHold = T.stairHold;
-        }
-        this.stairHold = Math.max(0, this.stairHold - dt);
+        if (this.treadT <= 0) { this.treadT = 0.12; this.tread = this.speed > 0.3 ? this.findTreads(pos, dir) : 0; }
       } else this.grade += (0 - this.grade) * damp(6, dt);
       const lowCeil = grounded && (this._lowCap || inp.crouch) && !!this.ray({ x: pos.x, y: pos.y + 0.52, z: pos.z }, { x: 0, y: 1, z: 0 }, 0.94);
       const crouching = grounded && (inp.crouch || lowCeil);
@@ -728,14 +662,12 @@ export class Character {
         }
       }
 
-      const baseTop = crouching ? T.crouch : inp.sprint && !this.carried ? T.sprint
-        : inp.walk ? T.walk : T.walk + (T.jog - T.walk) * smoothstep(0.35, 0.9, want);
+      const baseTop = crouching ? T.crouch : (inp.sprint && !this.carried ? T.sprint : inp.walk ? T.walk : T.walk + (T.jog - T.walk) * smoothstep(0.35, 0.9, want));
       const beamCap = this.beamW > 0.25 ? Math.min(baseTop, 1.08) : baseTop;
       const carryCap = this.carried ? Math.min(beamCap, 2.2) : beamCap;
       const wadeSlow = this.waterDepth > 0.05 ? 1 - 0.42 * clamp(this.waterDepth, 0, 0.95) : 1;
       const pushCap = dynPush ? Math.min(carryCap, 1.35) : carryCap;
-      const stairs = this.stairHold > 0 && !inp.walk;
-      const top = Math.min(pushCap * slow, stairs ? (inp.sprint ? T.stairSprint : T.stairJog) : Infinity) * wadeSlow * this.moves.landSlow();
+      const top = pushCap * slow * wadeSlow * this.moves.landSlow();
       if (grounded) {
         // --- steering: she runs where she faces, and she can only face where her legs have stepped her
         //     round to. The heading follows the stick at a rate that
@@ -802,7 +734,7 @@ export class Character {
           if (near < far) { braking = goal > 3.2 * near; goal = Math.min(goal, Math.max(0.25, 3.2 * Math.max(0, near - 0.08))); }
         }
         // (slowing down for a turn takes a couple of steps, it is not an emergency stop)
-        [this.spd, this.spdA] = spring(this.spd, this.spdA, goal, (braking || (stairs && this.spd > 1.65)) ? 0.06 : turning && goal < this.spd ? 0.17 : T.velHalflife * (inp.sprint ? 1.5 : 1), dt);
+        [this.spd, this.spdA] = spring(this.spd, this.spdA, goal, braking ? 0.06 : turning && goal < this.spd ? 0.17 : T.velHalflife * (inp.sprint ? 1.5 : 1), dt);
         const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw);
         this.vel.x = sy * this.spd; this.vel.z = cy * this.spd;
         this.acc.set(sy * this.spdA, 0, cy * this.spdA);
@@ -847,7 +779,7 @@ export class Character {
       this.pushT = ahead && ahead.height > T.stepMax && ahead.edgeDist < 0.6 && this.speed < 0.5 ? (this.pushT ?? 0) + dt : 0;
       if (this.state !== 'ground' && this.state !== 'air') {
         // entered sit or another state via context interact
-      } else if (vaultBarrier && (vaultBarrier.edgeDist < 0.74 || (inp.jump && vaultBarrier.edgeDist < 0.95))) {
+      } else if (vaultBarrier && (vaultBarrier.edgeDist < 0.48 || (inp.jump && vaultBarrier.edgeDist < 0.95))) {
         this.startVault(vaultBarrier);
       } else if (inp.slide && grounded && this.spd > 1.8 && !this.carried) {
         this.prep = null;
@@ -868,9 +800,8 @@ export class Character {
         this.startRoll(want > 1e-3 ? move.clone() : facing.clone());
       }
       if (this.prep && this.state === 'ground') {
-        // Sample the end of the push on the ground. The following
-        // physics interval is the first one spent in the air.
-        if (this.prep.t >= this.prep.dur - 1e-6) {
+        this.prep.t += dt;
+        if (this.prep.t >= this.prep.dur) {
           this.prep = null;
           this.lead = this.phase < 0.25 || this.phase >= 0.75 ? 'left' : 'right';     // the leg that is in front right now
           this.vel.y = T.jumpSpeed;
@@ -882,7 +813,7 @@ export class Character {
           this.moves.land = null;
           this.events.push('jump');
           this.sfxEvents.push({ type: 'jump', x: pos.x, y: pos.y, z: pos.z });
-        } else this.prep.t = Math.min(this.prep.dur, this.prep.t + dt);
+        }
       } else if (this.state !== 'ground') this.prep = null;
       if (this.state === 'ground' || this.state === 'air') delta = { x: this.vel.x * dt, z: this.vel.z * dt };
     }
@@ -919,12 +850,7 @@ export class Character {
       const v = Math.hypot(direct.x - before.x, direct.z - before.z) / dt;
       this.vel.set(s.dir.x * v, 0, s.dir.z * v);
       this.acc.set(0, 0, 0);
-      if (s.t >= s.dur) {
-        s.finish = true; // pose the last frame over the top before giving back control
-        this.state = 'ground';
-        this.spd = Math.min(v, TUNING.walk);
-        this.spdA = this.blockedT = 0;
-      }
+      if (s.t >= s.dur) { this.state = 'ground'; this.spd = Math.min(v, TUNING.walk); this.spdA = 0; this.blockedT = 0; this.phase = s.phase % 1; }
     }
 
     if (this.state === 'climb') {
@@ -964,10 +890,6 @@ export class Character {
         this.acc.set(0, 0, 0);
         this.legs.reset();
         this.ikW = 1;
-        this.phase = (s.hs > 0 ? 0.535 : 0.035) - dt / 0.68;
-        this.runWeight = 1;
-        this.strideN = 1;
-        this.flatPath = true;
         this.moves.vault = null;
         this.sfxEvents.push({ type: 'land', v: 2.2, x: direct.x, y: direct.y, z: direct.z });
       }
@@ -1107,7 +1029,7 @@ export class Character {
     }
     const probe = 0.75 + (airborne ? Math.max(0.02, -this.vel.y * dt + 0.02) : T.snap);
     const hit = this.ray({ x: pos.x, y: y0 + 0.75, z: pos.z }, { x: 0, y: -1, z: 0 }, probe);
-    let y1 = y0, landed = 0, impactTime = 0;
+    let y1 = y0, landed = 0;
     let pdx = 0, pdy = 0, pdz = 0;
     if (!airborne) {
       if (!hit) { airborne = true; this.vel.y = Math.min(this.vel.y, 0.5); }
@@ -1129,15 +1051,7 @@ export class Character {
     if (airborne) {
       y1 = y0 + (this.vel.y - 0.5 * T.gravity * dt) * dt;
       this.vel.y -= T.gravity * dt;
-      if (hit && this.vel.y <= 0 && y1 <= hit.point.y) {
-        // Only the part of this interval *after* contact belongs to the
-        // landing squat. Counting a second full tick caused a visible pop.
-        const impactV = Math.sqrt(Math.max(0, this.vel.y ** 2 - 2 * T.gravity * Math.max(0, hit.point.y - y1)));
-        const remaining = clamp((-this.vel.y - impactV) / T.gravity, 0, dt);
-        impactTime = dt - remaining;
-        y1 = hit.point.y; landed = -this.vel.y - remaining * T.gravity;
-        this.vel.y = 0; airborne = false;
-      }
+      if (hit && this.vel.y <= 0 && y1 <= hit.point.y) { y1 = hit.point.y; landed = -this.vel.y; this.vel.y = 0; airborne = false; }
     }
     this.kcc.computeColliderMovement(this.collider, { x: dx, y: y1 - y0, z: dz }, this.R.QueryFilterFlags.EXCLUDE_SENSORS);
     const m = this.kcc.computedMovement();
@@ -1155,7 +1069,6 @@ export class Character {
       // the legs take the landing (moves.js): the pelvis goes on down at the speed she arrived with,
       // braked over a distance that grows with it - from a dip of the knees to a squat with the hands down
       this.moves.startLanding(landed, this.speed);
-      if (this.moves.land) this.moves.land.t = -impactTime;
       this.landed = landed;
       // (a hard landing takes her speed: she comes down where she lands)
       if (this.moves.land) { const k = 1 - 0.85 * this.moves.land.stop; this.spd *= k; this.vel.x *= k; this.vel.z *= k; }
@@ -1221,21 +1134,21 @@ export class Character {
   }
 
   startStep(ledge) {
-    const dir = ledge.stepDir;
-    const start = this.position;
-    const edgeDist = Math.max(0.05, ledge.edge.clone().sub(start).dot(dir));
-    const yaw = Math.atan2(dir.x, dir.z);
-    const t1 = 0.44 + ledge.height * 0.31;
-    const t2 = 0.52 + ledge.height * 0.38;
+    const dir = ledge.normal.clone().negate();
+    // the foot that strikes next goes up first, unless it is about to land right now
+    const tab = this.legs.tables[this.gaits[0].name];
+    const until = (side) => { const d = tab[side].strike - this.phase; return d - Math.floor(d); };
+    let dLead = Math.min(until('left'), until('right'));
+    if (dLead < 0.12) dLead += 0.5;
+    const cycle = 1.2 + ledge.height * 0.5;                    // seconds per gait cycle: a deliberate pace
+    const t1 = clamp(dLead * cycle, 0.3, 0.62);                // the leading foot lands on the ledge
+    const t2 = 0.5 * cycle;                                    // the other one swings up and lands
+    const edgeDist = Math.max(0.05, ledge.edgeDist);
     this.state = 'step';
-    const s = this.stepS = {
-      t: 0, t1, dur: t1 + t2, cycle: t2 * 2, phase0: this.phase, phase: this.phase,
-      start, dir, yaw, ledge, edgeDist, a1: Math.max(0.04, edgeDist - 0.19),
-      a2: edgeDist + STEP_EXIT, v0: Math.min(this.speed, 1.4),
+    this.stepS = {
+      t: 0, t1, dur: t1 + t2, cycle, phase0: this.phase, phase: this.phase, dLead, start: this.position, dir, yaw: Math.atan2(dir.x, dir.z), ledge, edgeDist,
+      a1: Math.max(0, edgeDist - 0.2), a2: edgeDist + 0.32, v0: Math.min(this.speed, 1.4),
     };
-    this.walking.beginStep(s);
-    s.dLead = ((s.lead === 'left' ? 0.035 : 0.535) - this.phase + 1) % 1;
-    if (s.dLead > 0.78) s.dLead -= 1;
     this.ledgeAhead = null;
     this.events.push('step');
   }
@@ -1247,10 +1160,10 @@ export class Character {
     if (t < s.t1) {
       // she arrives, slowing down, while the leading foot is lifted onto the ledge
       const u = t / s.t1;
-      a = s.a1 * u * u * (3 - 2 * u) + Math.min(2.5 * s.a1, s.v0 * s.t1) * u * (1 - u) ** 2;
+      a = s.a1 * u * (2 - u);
     } else {
       const u = Math.min(1, (t - s.t1) / (s.dur - s.t1));
-      a = s.a1 + (s.a2 - s.a1) * u * u * (2 - u);
+      a = s.a1 + (s.a2 - s.a1) * (0.3 * u + 0.7 * u * u);
     }
     y = s.ledge.height * smoothstep(s.t1 - 0.04, s.t1 + (s.dur - s.t1) * 0.8, t);
     return new THREE.Vector3().copy(s.start).addScaledVector(s.dir, a).setY(s.start.y + y);
@@ -1258,6 +1171,7 @@ export class Character {
 
   /** Where the body will be `t` seconds from now (for choosing where a swinging foot lands). */
   predictRoot(t) {
+    if (this.state === 'step') { const p = this.stepPath(Math.min(this.stepS.dur, this.stepS.t + t)); return { x: p.x, z: p.z, yaw: this.stepS.yaw }; }
     const p = this.avatar.root.position;
     const yaw = this.predictYaw(t), mid = (this.yaw + yaw) / 2;             // along the arc she is turning on
     return { x: p.x + Math.sin(mid) * this.speed * t, z: p.z + Math.cos(mid) * this.speed * t, yaw };
@@ -1295,25 +1209,12 @@ export class Character {
     dt = Math.min(Math.max(dt, 0), 1 / 30);
     if (!Number.isFinite(this.speed)) this.speed = 0;
     if (!Number.isFinite(this.phase)) this.phase = 0;
-    if (this.state === 'air' && !this.flightPose && this.airTime < 0.04) {
-      // Leave the ground from the actual posed legs, including a pivot
-      // or a shortened stride. Do not switch directly to an idle clip.
-      const bones = ['hips', 'spine', 'chest', ...['left', 'right'].flatMap(side =>
-        ['UpperLeg', 'LowerLeg', 'Foot', 'Toes', 'UpperArm', 'LowerArm', 'Hand'].map(n => side + n))];
-      this.flightPose = {
-        hips: A.bone('hips').position.clone(),
-        floor: this.feetY, clearance: { left: 0, right: 0 },
-        bones: bones.map(name => [A.bone(name), A.bone(name).quaternion.clone()]),
-      };
-    } else if (this.state !== 'air' || this.airTime > 0.24) {
-      this.flightPose = null;
-    }
     const want = {};
     for (const n of CLIPS) want[n] = 0;
     let fade = 8;
 
     // locomotion blend by ground speed (a step onto a ledge is taken at a walk, whatever the body's speed is)
-    const stepping = this.state === 'step' || !!this.stepS?.finish;
+    const stepping = this.state === 'step';
     const v = stepping ? Math.max(this.speed, this.gaits[0].v) : this.speed;
     // turning on the spot is done with steps as well: the walk comes in with the rate of the turn
     // ... and when she has stopped with a foot left turned in or out, she puts it straight with one more step
@@ -1321,8 +1222,7 @@ export class Character {
     const askew = idle ? this.legs.restless() : null;
     this.squaring = idle && (!!askew || (this.squaring && !(this.feet.left.planted && this.feet.right.planted)));
     const turnRate = this.state === 'ground' ? Math.max(Math.abs(this.yawRate), this.turnWant, this.squaring ? 2.6 : 0) : 0;
-    const motionSpeed = this.walking.active ? this.walking.speed : v;
-    const loco = this.gaitWeights(stepping ? this.gaits[0].v : Math.max(motionSpeed, Math.min(turnRate * 0.6, this.gaits[0].v)));
+    const loco = this.gaitWeights(stepping ? this.gaits[0].v : Math.max(v, Math.min(turnRate * 0.6, this.gaits[0].v)));
 
     if (this.state === 'ground' || this.state === 'step') {
       Object.assign(want, loco);
@@ -1349,14 +1249,7 @@ export class Character {
       want.swim_idle = 1 - sw;
       want.swim_fwd = sw;
       fade = 10;
-    } else if (this.state === 'vault') {
-      const vault = this.moves.vault;
-      const intoRun = smoothstep(0.58, 0.99, vault.t / vault.dur);
-      const exit = this.gaitWeights(vault.exitSpeed);
-      for (const g of this.gaits) want[g.name] = exit[g.name] * intoRun;
-      want.idle = 1 - intoRun;
-      fade = 16;
-    } else if (this.state === 'climb' || this.state === 'sit') {
+    } else if (this.state === 'climb' || this.state === 'vault' || this.state === 'sit') {
       want.idle = 1; fade = 14;            // posed by moves.js over her relaxed stance
     }
 
@@ -1366,13 +1259,12 @@ export class Character {
     stride = wsum > 1e-3 ? stride / wsum : this.gaits[0].stride;
     // Fade out before stairs or sharp braking. Keep the same phase clock
     // for the torso, the planned landing points and both support impulses.
-    const effort = smoothstep(2.85, 4.6, this.state === 'vault' ? this.moves.vault.exitSpeed : v);
+    const effort = smoothstep(2.85, 4.6, v);
     const running = this.state === 'ground' && !this.tread && this.flatPath && !this.dancing && !this.carried;
     const level = 1 - smoothstep(0.015, 0.16, Math.abs(this.grade));
     const goalRun = running ? smoothstep(2, 2.75, v) * level * (1 - this.beamW) : 0;
     this.runWeight += (goalRun - this.runWeight) * damp(12, dt);
-    const rw = this.state === 'ground' ? smoothstep(0.02, 0.98, this.runWeight)
-      : this.state === 'vault' ? smoothstep(0.68, 1, this.moves.vault.t / this.moves.vault.dur) : 0;
+    const rw = this.state === 'ground' ? smoothstep(0.02, 0.98, this.runWeight) : 0;
     stride += (Math.max(2, v) * (0.68 - 0.08 * effort) - stride) * rw;
     // on stairs and slopes people take shorter steps: the stride shrinks (and the cadence rises) with the grade
     // ... and on a flight of stairs the step is as long as a tread is deep (or two treads at a run)
@@ -1390,16 +1282,7 @@ export class Character {
     // the steps are as long as the ground she covers in that time (none at all when she turns on the spot)
     const cycTurn = this.state === 'ground' && turnRate > 0.3 ? clamp(2.3 / turnRate, 0.68, 1.4) : Infinity;
     if (cycTurn < this.cycleTime) { this.cycleTime = cycTurn; this.strideK = clamp((v * cycTurn) / stride, 0.02, this.strideN); }
-    const walkCycle = Math.min(this.cycleTime, Math.max(0.72, 1.27 - 0.22 * this.speed), 1.21 / Math.max(0.1, this.speed));
-    const wasWalking = this.walking.active;
-    const walking = !stepping && this.walking.advance(dt, walkCycle);
-    if (this.lastHip && wasWalking && !walking && !stepping && this.state === 'ground') {
-      this.hipTransition = { ...this.lastHip, time: 0 };
-    }
-    if (walking || stepping || this.state !== 'ground') this.hipTransition = null;
-    if (walking) {
-      this.standing = false;
-    } else if (stepping) { this.phase = (this.stepS.phase + 1) % 1; this.cycleTime = this.stepS.cycle; }       // the step sets the pace of the legs
+    if (stepping) { this.phase = this.stepS.phase % 1; this.cycleTime = this.stepS.cycle; }       // the step sets the pace of the legs
     else if (this.state === 'ground' && v < 0.06 && this.weights.idle > 0.9) {
       // standing: the gait waits at the moment a foot is about to leave the ground, so that walking off
       // begins with a real step of that foot (alternating), not with a shuffle from somewhere mid-stride
@@ -1409,10 +1292,6 @@ export class Character {
       else if (askew) this.startFoot = askew;
       this.phase = (t[this.startFoot].off + 0.985) % 1;
     } else { this.standing = false; this.phase = (this.phase + dt / this.cycleTime) % 1; }
-    if (this.state === 'vault') {
-      const v = this.moves.vault;
-      this.phase = (2 + (v.hs > 0 ? 0.535 : 0.035) - (v.dur - v.t) / 0.68) % 1;
-    }
     this.times.idle = (this.times.idle + dt) % C.idle.duration;
     this.times.crouch_idle = (this.times.crouch_idle + dt) % C.crouch_idle.duration;
     this.times.dance = (this.times.dance + dt) % C.dance.duration;
@@ -1453,9 +1332,6 @@ export class Character {
         for (const [n, q] of Object.entries(pose)) A.blendBone(n, q, rw * (0.68 + 0.14 * effort));
       }
     }
-    if (stepping) this.walking.stepPosture(this.stepS);
-    else if (walking) this.walking.pose();
-    else if (this.walking.fadeOut) this.walking.fade(dt);
     // body mocap has no finger data: relaxed hands for that share of the blend
     if (noFingers > 0.01) for (const f of this.fingerBones) f.node.quaternion.slerp(f.q, Math.min(1, noFingers));
 
@@ -1495,15 +1371,10 @@ export class Character {
       const tuck = this.jumped ? clamp(1 - Math.abs(this.vel.y) / 2.2, 0, 1) : 0;
       const drop = smoothstep(3.0, 5.0, -this.vel.y);
       // how long until she lands
-      let reach = this.moves.land ? 1 : 0;
-      let contact = reach;
+      let reach = 0;
       if (this.vel.y < -1) {
         const p = A.root.position, hit = this.ray({ x: p.x, y: p.y + 0.3, z: p.z }, { x: 0, y: -1, z: 0 }, 3);
-        if (hit) {
-          const time = (hit.t - 0.3) / -this.vel.y;
-          reach = 1 - smoothstep(0.1, 0.28, time);
-          contact = 1 - smoothstep(0, 0.13, time);
-        }
+        if (hit) reach = 1 - smoothstep(0.1, 0.28, (hit.t - 0.3) / -this.vel.y);
       }
       for (const n of Object.keys(rise)) {
         q1.copy(fall[n]).slerp(rise[n], up);
@@ -1514,7 +1385,6 @@ export class Character {
         }
         if (drop > 0 && DROP[n]) q1.slerp(DROP[n], drop);
         if (reach > 0 && REACH[n]) q1.slerp(REACH[n], reach);
-        if (contact && TOUCHDOWN[n]) q1.slerp(TOUCHDOWN[n], contact);
         if (off < 1 && PUSH[n]) q1.copy(q2.copy(PUSH[n]).slerp(q1, off));
         A.blendBone(n, q1, this.airW);
       }
@@ -1526,13 +1396,11 @@ export class Character {
       const u = this.prep.t / this.prep.dur;
       prepGoal = u < 0.62 ? smoothstep(0, 0.5, u) : 1 - smoothstep(0.62, 0.95, u);
       pushGoal = smoothstep(0.62, 1, u);
-      const push = clamp((u - 0.62) / 0.38, 0, 1);
-      sq = -this.prep.depth * (smoothstep(0, 0.62, u) - smoothstep(0, 1, push))
-        + TUNING.jumpSpeed * this.prep.dur * 0.38 * push * push * (push - 1);
+      sq = -this.prep.depth * (u < 0.62 ? smoothstep(0, 0.62, u) : 1 - 1.15 * ((u - 0.62) / 0.38) ** 2);
     }
     this.prepW += (prepGoal - this.prepW) * damp(prepGoal > this.prepW ? 26 : 18, dt);
     this.pushW = (this.pushW ?? 0) + (pushGoal - (this.pushW ?? 0)) * damp(30, dt);
-    this.prepSq = sq;
+    this.prepSq += (sq - this.prepSq) * damp(this.prep ? 45 : 14, dt);
     this.crouch = this.pushW2 > 0.01 && this.pushHit ? -0.14 * this.pushW2 * clamp((0.92 - this.pushHit.topY) / 0.36, 0, 1) : 0;
     if (this.prepW > 0.005) for (const n of Object.keys(PREP)) A.blendBone(n, PREP[n], this.prepW * 0.9);
     if (this.pushW > 0.005 && this.state === 'ground') for (const n of Object.keys(PUSH)) if (!/Leg|Foot/.test(n)) A.blendBone(n, PUSH[n], this.pushW * 0.8);
@@ -1587,29 +1455,17 @@ export class Character {
       }
     }
 
-    if (this.flightPose) {
-      const prior = 1 - smoothstep(0, 0.165, this.airTime);
-      A.bone('hips').position.lerp(this.flightPose.hips, prior);
-      for (const [bone, q] of this.flightPose.bones) bone.quaternion.slerp(q, prior);
-    }
     A.root.updateMatrixWorld(true);
     if (loose && !this.carried) this.armClearance(dt);
     // feet are planted only while she stands on something; the moment she leaves the ground the legs
     // belong to the jump / roll / slide / vault / sit / swim / climb and the suspension state is forgotten
     if ((this.state === 'ground' && !this.dancing) || this.state === 'step') {
       this.ikW += (1 - this.ikW) * damp(18, dt);
-      if (stepping) {
-        this.walking.solveStep(this.stepS, dt);
-        if (this.stepS.finish) this.stepS = null;
-      } else if (walking) this.walking.solve(dt);
-      else this.legs.update(dt, this.ikW);
+      this.legs.update(dt, this.ikW);
     } else {
       this.ikW = 0;
       this.pelvis = this.pelvisV = this.reach = 0;
       this.legs.reset();
-    }
-    if (this.state === 'air' && !this.jumped && this.flightPose) {
-      this.legs.clearEdge(this.flightPose, dt);
     }
     if (this.state === 'ground') {
       this.moves.squatHands();
@@ -1629,22 +1485,6 @@ export class Character {
       A.addBone('neck', torso(-0.26 * sw, 0, 0));
       A.addBone('head', torso(-0.32 * sw, 0, 0));
     }
-    const height = A.bone('hips').getWorldPosition(v1).y;
-    const vy = this.lastHip && dt > 0 ? (height - this.lastHip.height) / dt : 0;
-    this.lastHip = { height, vy };
-  }
-
-  // Continue the last support's vertical velocity when control changes
-  // on a tread or incline. The feet are solved after this adjustment.
-  transferHeight(hips, dt) {
-    const tr = this.hipTransition;
-    if (!tr) return;
-    tr.time += dt;
-    const u = Math.min(tr.time / 0.17, 1);
-    const y = hips.getWorldPosition(v1).y;
-    hips.position.y += ((tr.height - y) * (1 + 2 * u) + tr.vy * tr.time) * (1 - u) ** 2;
-    hips.updateWorldMatrix(false, true);
-    if (u >= 1) this.hipTransition = null;
   }
 
   /** Two-hand IK grip matched to the exact 3D width/radius of the carried box or ball. */
