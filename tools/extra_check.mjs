@@ -158,6 +158,12 @@ const stepSim = (sec, fn = null) => {
         const bp = bonePos(bn);
         if (Math.abs(bp.z - barZ) < 0.16) minLegClear = Math.min(minLegClear, bp.y - barTop);
       }
+      // A high ankle can still leave the toe of a pointed boot inside the rail.
+      for (const side of ['left', 'right']) {
+        const toe = avatar.bone(side + 'Toes');
+        const tip = toe.localToWorld(new THREE.Vector3(0, -0.039, ch.v0sign * 0.046));
+        if (Math.abs(tip.z - barZ) < 0.16) minLegClear = Math.min(minLegClear, tip.y - barTop);
+      }
     }
   });
   console.log(`parkour speed-vault    vaulted ${vaults} barriers, z=${ch.position.z.toFixed(2)} m, hand slip ${(maxPlantSlip * 100).toFixed(2)} cm, leg clearance +${(minLegClear * 100).toFixed(1)} cm, exit speed ${minExitSpd.toFixed(2)} m/s`);
