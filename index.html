@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <title>Rizzi 3D — полигон</title>
+    <meta name="description" content="Управляйте Риззи в трёхмерном мире. Пройдите полосу паркура, пробегите по холмам или переплывите бассейн." />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <style>
+      :root { --ink: #26221f; --cyan: #4bb6c6; --paper: rgba(255, 255, 255, 0.8); font-family: 'Avenir Next', 'Segoe UI', system-ui, -apple-system, sans-serif; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #eef2f1; color: var(--ink); }
+      #app, #app canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+      #panel {
+        position: fixed; left: 16px; top: 16px; width: 252px; padding: 16px 16px 12px; display: flex; flex-direction: column; gap: 12px;
+        background: var(--paper); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid rgba(38, 34, 31, 0.1);
+        border-radius: 18px; box-shadow: 0 12px 40px rgba(40, 60, 80, 0.12); max-height: calc(100vh - 32px); overflow-y: auto;
+        transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.3s;
+      }
+      body.collapsed #panel { transform: translateX(calc(-100% - 24px)); opacity: 0; pointer-events: none; }
+      header { display: flex; align-items: center; gap: 10px; }
+      .badge { font-weight: 800; letter-spacing: 0.06em; font-size: 17px; padding: 3px 11px 2px; border: 2.5px solid var(--ink); border-radius: 9px; background: #fff; }
+      .close { margin-left: auto; border: none; background: none; font-size: 16px; cursor: pointer; opacity: 0.5; padding: 2px 4px; color: var(--ink); }
+      h2 { margin: 0 0 6px; font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase; opacity: 0.55; font-weight: 700; }
+      dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 12.5px; align-items: center; }
+      dt { white-space: nowrap; }
+      dd { margin: 0; opacity: 0.75; }
+      kbd { font: inherit; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: #fff; border: 1px solid rgba(38, 34, 31, 0.22); box-shadow: 0 1px 0 rgba(38, 34, 31, 0.18); }
+      .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+      .chips button { font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer; color: var(--ink); background: #fff; border: 1px solid rgba(38, 34, 31, 0.16); }
+      .chips button:hover { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(75, 182, 198, 0.18); }
+      label.tg { display: flex; align-items: center; gap: 9px; font-size: 12.5px; padding: 3px 0; cursor: pointer; user-select: none; }
+      label.tg input { appearance: none; width: 32px; height: 18px; border-radius: 9px; background: #cfcac6; position: relative; margin: 0; cursor: pointer; transition: background 0.2s; flex: none; }
+      label.tg input::after { content: ''; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform 0.2s; }
+      label.tg input:checked { background: var(--cyan); }
+      label.tg input:checked::after { transform: translateX(14px); }
+      #hud { position: fixed; right: 16px; top: 16px; display: flex; gap: 8px; font-size: 12.5px; pointer-events: none; }
+      #hud div { background: var(--paper); backdrop-filter: blur(10px); border: 1px solid rgba(38, 34, 31, 0.1); border-radius: 12px; padding: 7px 12px; min-width: 76px; text-align: center; }
+      #hud small { display: block; font-size: 9.5px; letter-spacing: 0.12em; text-transform: uppercase; opacity: 0.5; }
+      #hud b { font-variant-numeric: tabular-nums; }
+      #act-hint {
+        position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(10px);
+        background: var(--paper); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+        border: 1.5px solid rgba(75, 182, 198, 0.55); border-radius: 999px; padding: 7px 16px;
+        font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px;
+        box-shadow: 0 8px 24px rgba(38, 60, 75, 0.14); cursor: pointer; opacity: 0; pointer-events: none;
+        transition: opacity 0.18s, transform 0.18s; z-index: 4;
+      }
+      #act-hint.on { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0); }
+      #panel-toggle { position: fixed; left: 16px; top: 16px; width: 40px; height: 40px; border-radius: 12px; border: 1px solid rgba(38, 34, 31, 0.14); background: var(--paper); cursor: pointer; font-size: 18px; display: none; color: var(--ink); }
+      body.collapsed #panel-toggle { display: block; }
+      #pad { position: fixed; right: 18px; bottom: 22px; display: none; gap: 10px; align-items: flex-end; z-index: 3; }
+      body.touch #pad { display: flex; }
+      #pad button { width: 64px; height: 64px; border-radius: 50%; border: 2px solid rgba(38, 34, 31, 0.35); background: rgba(255, 255, 255, 0.72); font: inherit; font-size: 11.5px; font-weight: 700; color: var(--ink); touch-action: none; }
+      #pad button.on { background: var(--cyan); color: #fff; border-color: var(--cyan); }
+      #stick-ui { position: fixed; left: 0; top: 0; width: 112px; height: 112px; margin: -56px 0 0 -56px; border-radius: 50%; border: 2px solid rgba(38, 34, 31, 0.24); background: rgba(255, 255, 255, 0.28); pointer-events: none; display: none; z-index: 3; }
+      #stick-ui.on { display: block; }
+      #stick-thumb { position: absolute; left: 50%; top: 50%; width: 42px; height: 42px; margin: -21px 0 0 -21px; border-radius: 50%; background: rgba(75, 182, 198, 0.82); box-shadow: 0 2px 8px rgba(38, 34, 31, 0.2); }
+      #loading { position: fixed; inset: 0; display: grid; place-items: center; background: #eef2f1; z-index: 5; transition: opacity 0.6s; }
+      #loading.done { opacity: 0; pointer-events: none; }
+      #loading .box { width: 220px; text-align: center; font-size: 13px; letter-spacing: 0.08em; }
+      #loading .track { height: 4px; border-radius: 2px; background: #d9dedd; margin-top: 12px; overflow: hidden; }
+      #bar { height: 100%; width: 0; background: var(--cyan); transition: width 0.2s; }
+      #retry { margin-top: 12px; padding: 8px 14px; border: 1px solid var(--cyan); border-radius: 12px; background: white; color: inherit; cursor: pointer; }
+      body.touch #pad { bottom: max(16px, env(safe-area-inset-bottom)); right: max(16px, env(safe-area-inset-right)); }
+      body.touch #pad button { padding: 0; font-size: 10.5px; }
+      body.touch:not(.collapsed) #pad, body.touch:not(.collapsed) #act-hint { display: none; }
+      @media (max-width: 720px) {
+        #panel { width: min(260px, 100vw - 32px); padding: 12px; z-index: 4; }
+        body:not(.collapsed) #hud { display: none; }
+        #hud { gap: 4px; right: 12px; }
+        #hud div { min-width: 0; padding: 6px 8px; font-size: 12px; }
+        #hud small { font-size: 9px; letter-spacing: 0.05em; }
+        body.touch.collapsed #pad { display: grid; grid-template-columns: repeat(2, 60px); gap: 8px; }
+        body.touch #pad button { width: 60px; height: 60px; font-size: 10px; }
+        body.touch #b-act { grid-column: span 2; width: 100%; height: 36px; border-radius: 18px; }
+        body.touch #act-hint { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <aside id="panel">
+      <header><span class="badge">RIZZI</span><button class="close" id="panel-close" aria-label="Скрыть панель" title="Скрыть">✕</button></header>
+      <section>
+        <h2>Управление</h2>
+        <dl>
+          <dt><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></dt><dd>движение</dd>
+          <dt><kbd>Shift</kbd></dt><dd>спринт</dd>
+          <dt><kbd>C</kbd></dt><dd>шаг ↔ бег</dd>
+          <dt><kbd>Space</kbd></dt><dd>прыжок; у высокого уступа — подъём</dd>
+          <dt><kbd>E</kbd></dt><dd>перекат</dd>
+          <dt><kbd>F</kbd></dt><dd>взять / бросить; сесть</dd>
+          <dt><kbd>Q</kbd></dt><dd>присед; на бегу — подкат</dd>
+          <dt><kbd>G</kbd></dt><dd>танец</dd>
+          <dt><kbd>M</kbd> / 2×клик</dt><dd>свободная камера мышью</dd>
+          <dt><kbd>R</kbd></dt><dd>в начало</dd>
+          <dt>сама</dt><dd>зашагивает до 0.6 м, паркур через барьеры, толкает ящики, плывёт</dd>
+          <dt>мышь</dt><dd>камера, колесо — зум</dd>
+        </dl>
+      </section>
+      <section>
+        <h2>Куда</h2>
+        <div class="chips" id="places">
+          <button data-place="stairs">Лестница</button><button data-place="ledges">Уступы</button><button data-place="parkour">Паркур</button>
+          <button data-place="ferry">Балка и паром</button><button data-place="pool">Бассейн</button><button data-place="rubble">Плиты</button>
+          <button data-place="hills">Холмы</button><button data-place="slopes">Склоны</button><button data-place="start">Старт</button>
+        </div>
+      </section>
+      <section>
+        <label class="tg"><input type="checkbox" id="t-walk" />Ходить шагом</label>
+        <label class="tg"><input type="checkbox" id="t-crouch" />Присед</label>
+        <label class="tg"><input type="checkbox" id="t-sound" checked />Звук шагов и среды</label>
+        <label class="tg"><input type="checkbox" id="t-freelook" />Камера мышью без зажатия</label>
+        <label class="tg"><input type="checkbox" id="t-ik" />Показать опору стоп и куда встанет нога</label>
+        <label class="tg"><input type="checkbox" id="t-slow" />Замедление ×5</label>
+      </section>
+    </aside>
+    <button id="panel-toggle" title="Показать панель">☰</button>
+    <div id="hud">
+      <div><small>состояние</small><b id="hud-state">—</b></div>
+      <div><small>скорость</small><b id="hud-speed">0</b></div>
+      <div><small>высота</small><b id="hud-height">0</b></div>
+    </div>
+    <div id="act-hint"><kbd>F</kbd><span id="act-label">взять</span></div>
+    <div id="stick-ui"><div id="stick-thumb"></div></div>
+    <div id="pad"><button id="b-act" style="display:none">ДЕЙСТВИЕ</button><button id="b-crouch">ПРИСЕД</button><button id="b-run">СПРИНТ</button><button id="b-roll">ПЕРЕКАТ</button><button id="b-jump">ПРЫЖОК</button></div>
+    <div id="loading" role="status"><div class="box"><span id="load-status">ЗАГРУЗКА ПОЛИГОНА…</span><div class="track"><div id="bar"></div></div><button id="retry" hidden>Повторить</button></div></div>
+    <script type="module">
+      import('./src/game/play.js').catch((error) => {
+        console.error(error);
+        document.querySelector('#load-status').textContent = /WebGL/i.test(error.message)
+          ? 'Для игры нужен браузер с поддержкой WebGL 2.'
+          : 'Не удалось загрузить мир. Проверьте соединение и попробуйте ещё раз.';
+        document.querySelector('#loading .track').hidden = true;
+        const retry = document.querySelector('#retry');
+        retry.hidden = false;
+        retry.onclick = () => location.reload();
+      });
+    </script>
+  </body>
+</html>

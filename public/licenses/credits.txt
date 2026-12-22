@@ -1,0 +1,21 @@
+Rizzi 3D
+
+The Rizzi character model is based on AvatarSample_A by pixiv Inc.
+https://vroid.pixiv.help/hc/en-us/articles/4402394424089
+
+Idle motion comes from pixiv/ChatVRM (MIT, see ChatVRM.txt).
+https://github.com/pixiv/ChatVRM/blob/main/public/idle_loop.vrma
+
+Additional animations use the Universal Animation Library 1 and 2
+by Quaternius (CC0 1.0).
+https://quaternius.com/
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The walking and running data come from the CMU Graphics Lab Motion Capture
+Database (takes 35_01, 08_01, 16_35 and 09_01). The database was created
+with funding from NSF EIA-0196217. BVH conversion by Bruce Hahne.
+http://mocap.cs.cmu.edu/
+
+Three.js, three-vrm and three-vrm-animation use the MIT license.
+See three.txt and three-vrm.txt.
+Rapier uses the Apache License 2.0. See Rapier.txt.

@@ -1,0 +1,25 @@
+{
+  "name": "rizzi-3d",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "model": "python3 tools/build_rizzi.py",
+    "validate": "node tools/validate.mjs",
+    "check": "node tools/game_check.mjs && node tools/extra_check.mjs && node tools/run_check.mjs",
+    "anims": "node tools/retarget_ual.mjs && node tools/retarget_cmu.mjs"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
+    "@pixiv/three-vrm": "^3.6.1",
+    "@pixiv/three-vrm-animation": "^3.6.1",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "gltf-validator": "^2.0.0-dev.3.10",
+    "vite": "^7.0.0"
+  }
+}

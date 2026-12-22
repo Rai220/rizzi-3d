@@ -1,0 +1,55 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.secret
+request_dump_*.json
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Logs & caches
+*.log
+.cache/
+tmp/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Web viewers
+node_modules/
+dist/
+build/
+.vite/
+.next/
+
+# Blender backups & temp files
+*.blend1
+*.blend2
+*.blend@
+
+# Large ML weights & checkpoints
+*.ckpt
+*.safetensors
+*.pt
+*.pth
+*.onnx
+checkpoints/
+weights/
